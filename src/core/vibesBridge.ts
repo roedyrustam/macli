@@ -72,6 +72,7 @@ const runtimeEsmImport = new Function('specifier', 'return import(specifier)') a
 ) => Promise<T>;
 
 const moduleCache = new Map<string, Promise<unknown>>();
+const pluginInstalledCache = new Map<string, boolean>();
 let slicesCache: Record<string, SkillSlice> | null = null;
 let slicesCacheRoot: string | null = null;
 
@@ -86,15 +87,21 @@ export function resolveVibesPluginRoot(): string {
 }
 
 /**
- * Checks whether the vibes-plug plugin directory and core scripts are present.
+ * Checks whether the vibes-plug plugin directory and core scripts are present (memoized per root).
  */
 export async function isVibesPluginInstalled(): Promise<boolean> {
   const root = resolveVibesPluginRoot();
+  const cached = pluginInstalledCache.get(root);
+  if (cached !== undefined) {
+    return cached;
+  }
   try {
     await access(path.join(root, 'scripts', 'skill-dispatcher.mjs'), constants.R_OK);
+    pluginInstalledCache.set(root, true);
     return true;
   } catch (err: unknown) {
     void err;
+    pluginInstalledCache.set(root, false);
     return false;
   }
 }

@@ -1,13 +1,15 @@
 import { ChatAnthropic } from '@langchain/anthropic';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { BaseMessage, HumanMessage, SystemMessage } from '@langchain/core/messages';
-import { DynamicTool, StructuredToolInterface } from '@langchain/core/tools';
+import { DynamicStructuredTool, DynamicTool, StructuredToolInterface } from '@langchain/core/tools';
 import { ChatGoogleGenerativeAI } from '@langchain/google-genai';
 import { MemorySaver } from '@langchain/langgraph';
 import { createReactAgent } from '@langchain/langgraph/prebuilt';
+import { readFile } from 'node:fs/promises';
 import crypto from 'node:crypto';
 import ora from 'ora';
 import pc from 'picocolors';
+import { z } from 'zod';
 import type {
   GuardEvaluationResult,
   ReasoningProfileId,
@@ -18,11 +20,13 @@ import type {
   SubagentSpec,
   SwarmExecutionPlan,
   SwarmExecutionResult,
+  SwarmStreamEvent,
   SwarmTopology,
+  TokenUsageSummary,
   WorkerExecutionOutcome,
 } from '../types';
 import { McpClientManager } from './mcpClient';
-import { getOsTools } from './tools/osTools';
+import { ApproveMode, getOsTools } from './tools/osTools';
 import { getVibesTools } from './tools/vibesTools';
 import {
   dispatchHeadlessSwarm,
@@ -41,6 +45,14 @@ export interface ExecuteTaskOptions {
   reasoning?: ReasoningProfileId;
   deterministic?: boolean;
   json?: boolean;
+  workspaceRoot?: string;
+  approveMode?: ApproveMode;
+  recursionLimit?: number;
+  workerTimeoutMs?: number;
+  maxTokens?: number;
+  maxCostUsd?: number;
+  maxRepairIterations?: number;
+  onEvent?: (event: SwarmStreamEvent) => void;
 }
 
 interface ModelResolution {
@@ -80,6 +92,72 @@ function selectAnthropicModelId(profile: ReasoningProfileId): { primary: string;
     return { primary: 'claude-opus-4-6', fallback: 'claude-sonnet-4-5-20250929' };
   }
   return { primary: 'claude-sonnet-4-5-20250929', fallback: 'claude-haiku-4-5-20251001' };
+}
+
+function estimateCostUsd(modelLabel: string, inputTokens: number, outputTokens: number): number {
+  const lower = modelLabel.toLowerCase();
+  let inRate = 0.0000003; // default flash-tier $/token
+  let outRate = 0.0000025;
+  if (lower.includes('opus')) {
+    inRate = 0.000015;
+    outRate = 0.000075;
+  } else if (lower.includes('sonnet')) {
+    inRate = 0.000003;
+    outRate = 0.000015;
+  } else if (lower.includes('haiku')) {
+    inRate = 0.0000008;
+    outRate = 0.000004;
+  } else if (lower.includes('pro')) {
+    inRate = 0.00000125;
+    outRate = 0.00001;
+  } else if (lower.includes('flash-lite')) {
+    inRate = 0.0000001;
+    outRate = 0.0000004;
+  }
+  return Number((inputTokens * inRate + outputTokens * outRate).toFixed(6));
+}
+
+function extractTokenUsage(messages: BaseMessage[], modelLabel: string): TokenUsageSummary {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+  for (const msg of messages) {
+    const meta = (msg as unknown as { usage_metadata?: Record<string, unknown> }).usage_metadata;
+    if (meta && typeof meta === 'object') {
+      const inp = typeof meta.input_tokens === 'number' ? meta.input_tokens : 0;
+      const out = typeof meta.output_tokens === 'number' ? meta.output_tokens : 0;
+      const tot = typeof meta.total_tokens === 'number' ? meta.total_tokens : inp + out;
+      inputTokens += inp;
+      outputTokens += out;
+      totalTokens += tot;
+    }
+  }
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    estimatedCostUsd: estimateCostUsd(modelLabel, inputTokens, outputTokens),
+  };
+}
+
+function mergeTokenUsage(items: Array<TokenUsageSummary | undefined>): TokenUsageSummary {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+  let estimatedCostUsd = 0;
+  for (const item of items) {
+    if (!item) continue;
+    inputTokens += item.inputTokens;
+    outputTokens += item.outputTokens;
+    totalTokens += item.totalTokens;
+    estimatedCostUsd += item.estimatedCostUsd;
+  }
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    estimatedCostUsd: Number(estimatedCostUsd.toFixed(6)),
+  };
 }
 
 function extractMessageText(message: BaseMessage | undefined): string {
@@ -187,31 +265,67 @@ export class SwarmDirector {
     };
   }
 
-  private buildMcpTools(): DynamicTool[] {
-    const mcpTools: DynamicTool[] = [];
+  private buildMcpTools(): Array<StructuredToolInterface | DynamicTool> {
+    const mcpTools: Array<StructuredToolInterface | DynamicTool> = [];
+    const usedNames = new Set<string>();
     for (const skill of this.skills) {
       if (skill.source === 'mcp_server' && skill.mcpServerName) {
         const serverName = skill.mcpServerName;
         const toolName = skill.name;
+        const baseName = `${serverName}_${toolName}`.replace(/[^a-zA-Z0-9_-]/g, '_').substring(0, 60);
+        let uniqueName = baseName;
+        let suffix = 1;
+        while (usedNames.has(uniqueName)) {
+          uniqueName = `${baseName.substring(0, 56)}_${suffix++}`;
+        }
+        usedNames.add(uniqueName);
+
+        const invokeMcp = async (args: Record<string, unknown>) => {
+          try {
+            const result = await this.mcpManager.executeTool(serverName, toolName, args);
+            return JSON.stringify((result as { content?: unknown }).content || result);
+          } catch (error: unknown) {
+            const message = error instanceof Error ? error.message : String(error);
+            return `[MCP ERROR] Failed executing ${toolName}: ${message}`;
+          }
+        };
+
+        if (skill.mcpToolArgsSchema && typeof skill.mcpToolArgsSchema === 'object') {
+          try {
+            const zodSchema = z.fromJSONSchema(
+              skill.mcpToolArgsSchema as Parameters<typeof z.fromJSONSchema>[0]
+            );
+            mcpTools.push(
+              new DynamicStructuredTool({
+                name: uniqueName,
+                description: skill.description || `MCP tool ${toolName} from ${serverName}`,
+                schema: zodSchema as z.ZodTypeAny,
+                func: async (input: unknown) => {
+                  const args =
+                    input && typeof input === 'object' ? (input as Record<string, unknown>) : { input };
+                  return invokeMcp(args);
+                },
+              })
+            );
+            continue;
+          } catch (schemaErr: unknown) {
+            void schemaErr;
+          }
+        }
+
         mcpTools.push(
           new DynamicTool({
-            name: `${serverName}_${toolName}`.replace(/[^a-zA-Z0-9_-]/g, '_').substring(0, 64),
+            name: uniqueName,
             description: skill.description || `MCP tool ${toolName} from ${serverName}`,
             func: async (input: string) => {
+              let parsedInput: Record<string, unknown> = {};
               try {
-                let parsedInput: Record<string, unknown> = {};
-                try {
-                  parsedInput = JSON.parse(input) as Record<string, unknown>;
-                } catch (parseErr: unknown) {
-                  void parseErr;
-                  parsedInput = { input };
-                }
-                const result = await this.mcpManager.executeTool(serverName, toolName, parsedInput);
-                return JSON.stringify((result as { content?: unknown }).content || result);
-              } catch (error: unknown) {
-                const message = error instanceof Error ? error.message : String(error);
-                return `[MCP ERROR] Failed executing ${toolName}: ${message}`;
+                parsedInput = JSON.parse(input) as Record<string, unknown>;
+              } catch (parseErr: unknown) {
+                void parseErr;
+                parsedInput = { input };
               }
+              return invokeMcp(parsedInput);
             },
           })
         );
@@ -257,17 +371,109 @@ export class SwarmDirector {
     ].join('\n');
   }
 
+  private filterToolsForRole(
+    subagent: SubagentRoleId,
+    osTools: StructuredToolInterface[],
+    vibesTools: StructuredToolInterface[],
+    mcpTools: Array<StructuredToolInterface | DynamicTool>
+  ): Array<StructuredToolInterface | DynamicTool> {
+    const readOnlyRoles = new Set<SubagentRoleId>(['quality-guardian', 'reverse-security-auditor']);
+    const allowedOs = readOnlyRoles.has(subagent)
+      ? osTools.filter((t) => t.name !== 'file_writer')
+      : osTools;
+    return [...allowedOs, ...vibesTools, ...mcpTools];
+  }
+
+  private async evaluateWrittenOrOutputGuards(
+    skill: string,
+    prompt: string,
+    outputText: string,
+    writtenFiles: string[]
+  ): Promise<GuardEvaluationResult> {
+    if (writtenFiles.length === 0) {
+      return evaluateGuardRules({ skill, code: outputText, prompt });
+    }
+    const aggregatedFindings: GuardEvaluationResult['findings'] = [];
+    const matchedSkills = new Set<string>();
+    let rulesEvaluated = 0;
+    let errorCount = 0;
+    let warnCount = 0;
+
+    for (const filePath of writtenFiles) {
+      try {
+        const code = await readFile(filePath, 'utf-8');
+        const res = await evaluateGuardRules({ skill, filePath, code, prompt });
+        rulesEvaluated += res.rulesEvaluated;
+        errorCount += res.errorCount;
+        warnCount += res.warnCount;
+        for (const s of res.matchedSkills) matchedSkills.add(s);
+        aggregatedFindings.push(...res.findings);
+      } catch (err: unknown) {
+        void err;
+      }
+    }
+
+    return {
+      matchedSkills: Array.from(matchedSkills),
+      rulesEvaluated,
+      passed: errorCount === 0,
+      errorCount,
+      warnCount,
+      findingsCount: aggregatedFindings.length,
+      findings: aggregatedFindings,
+    };
+  }
+
+  private emitStreamEvent(
+    onEvent: ((event: SwarmStreamEvent) => void) | undefined,
+    type: SwarmStreamEvent['type'],
+    swarmId: string,
+    data: Record<string, unknown>
+  ): void {
+    onEvent?.({
+      type,
+      timestamp: new Date().toISOString(),
+      swarmId,
+      data,
+    });
+  }
+
+  private isBudgetExceeded(
+    workers: WorkerExecutionOutcome[],
+    maxTokens?: number,
+    maxCostUsd?: number
+  ): string | null {
+    const usage = mergeTokenUsage(workers.map((w) => w.tokenUsage));
+    if (typeof maxTokens === 'number' && maxTokens > 0 && usage.totalTokens >= maxTokens) {
+      return `Token budget exceeded (${usage.totalTokens} >= ${maxTokens})`;
+    }
+    if (typeof maxCostUsd === 'number' && maxCostUsd > 0 && usage.estimatedCostUsd >= maxCostUsd) {
+      return `Cost budget exceeded ($${usage.estimatedCostUsd} >= $${maxCostUsd})`;
+    }
+    return null;
+  }
+
   private async runLlmSpecialist(
+    swarmId: string,
     assignment: SubagentAssignment,
     taskPrompt: string,
     models: ModelResolution,
     specMap: Map<SubagentRoleId, SubagentSpec>,
-    tools: Array<StructuredToolInterface | DynamicTool>,
-    debug: boolean
+    osTools: StructuredToolInterface[],
+    vibesTools: StructuredToolInterface[],
+    mcpTools: Array<StructuredToolInterface | DynamicTool>,
+    writtenFiles: Set<string>,
+    opts: {
+      debug: boolean;
+      recursionLimit: number;
+      workerTimeoutMs: number;
+      onEvent?: (event: SwarmStreamEvent) => void;
+    }
   ): Promise<{ outcome: WorkerExecutionOutcome; modelUsed: string }> {
     const startedAt = Date.now();
     const workerId = `worker-${assignment.subagent}-${assignment.skill}`;
     const systemPrompt = await this.buildSpecialistPrompt(assignment, specMap);
+    const workerTools = this.filterToolsForRole(assignment.subagent, osTools, vibesTools, mcpTools);
 
     await publishSwarmEvent('worker:dispatch', {
       workerId,
@@ -276,52 +482,57 @@ export class SwarmDirector {
       skill: assignment.skill,
       status: 'EXECUTING',
     });
+    this.emitStreamEvent(opts.onEvent, 'worker:dispatch', swarmId, {
+      workerId,
+      subagent: assignment.subagent,
+      skill: assignment.skill,
+    });
 
-    const invokeWithModel = async (llm: BaseChatModel) => {
-      const agent = createReactAgent({
-        llm,
-        tools,
-        prompt: systemPrompt,
-        checkpointer: this.checkpointer,
-      });
-      return agent.invoke(
-        { messages: [new HumanMessage(taskPrompt)] },
-        { configurable: { thread_id: `${workerId}-${crypto.randomUUID()}` } }
-      );
-    };
+    const modelWithFallback = models.fallback
+      ? models.primary.withFallbacks([models.fallback])
+      : models.primary;
 
     let modelUsed = models.primaryLabel;
     let outputText = '';
-    let status = 'COMPLETED';
+    let status: WorkerExecutionOutcome['status'] = 'COMPLETED';
+    let tokenUsage: TokenUsageSummary | undefined;
+    const filesBefore = new Set(writtenFiles);
 
     try {
-      const result = await invokeWithModel(models.primary);
+      const agent = createReactAgent({
+        llm: modelWithFallback as unknown as BaseChatModel,
+        tools: workerTools,
+        prompt: systemPrompt,
+        checkpointer: this.checkpointer,
+      });
+      const result = await agent.invoke(
+        { messages: [new HumanMessage(taskPrompt)] },
+        {
+          configurable: { thread_id: `${swarmId}:${workerId}` },
+          recursionLimit: opts.recursionLimit,
+          signal: AbortSignal.timeout(opts.workerTimeoutMs),
+        }
+      );
       outputText = extractMessageText(result.messages[result.messages.length - 1]);
-    } catch (primaryErr: unknown) {
-      if (models.fallback && models.fallbackLabel) {
-        if (debug) {
-          const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
-          process.stderr.write(`[Cascade Fallback] ${models.primaryLabel} failed (${msg}); switching to ${models.fallbackLabel}\n`);
-        }
-        try {
-          const fallbackResult = await invokeWithModel(models.fallback);
-          modelUsed = models.fallbackLabel;
-          outputText = extractMessageText(fallbackResult.messages[fallbackResult.messages.length - 1]);
-        } catch (fallbackErr: unknown) {
-          status = 'FAILED';
-          outputText = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
-        }
-      } else {
-        status = 'FAILED';
-        outputText = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      tokenUsage = extractTokenUsage(result.messages, modelUsed);
+    } catch (err: unknown) {
+      status = 'FAILED';
+      outputText = err instanceof Error ? err.message : String(err);
+      if (opts.debug) {
+        process.stderr.write(`[Worker Failed] ${workerId}: ${outputText}\n`);
+      }
+      if (models.fallbackLabel && outputText.toLowerCase().includes('fallback')) {
+        modelUsed = models.fallbackLabel;
       }
     }
 
-    const guardEvaluation = await evaluateGuardRules({
-      skill: assignment.skill,
-      code: outputText,
-      prompt: taskPrompt,
-    });
+    const newlyWritten = Array.from(writtenFiles).filter((f) => !filesBefore.has(f));
+    const guardEvaluation = await this.evaluateWrittenOrOutputGuards(
+      assignment.skill,
+      taskPrompt,
+      outputText,
+      newlyWritten
+    );
 
     const outcome: WorkerExecutionOutcome = {
       workerId,
@@ -331,10 +542,11 @@ export class SwarmDirector {
       focus: assignment.focus,
       thinkingBudget: assignment.thinkingBudget,
       targetModelTier: modelUsed,
-      status: guardEvaluation.passed ? status : 'FLAGGED',
+      status: status === 'FAILED' ? 'FAILED' : guardEvaluation.passed ? 'COMPLETED' : 'FLAGGED',
       durationMs: Math.max(1, Date.now() - startedAt),
       output: outputText,
       guardEvaluation,
+      tokenUsage,
     };
 
     await publishSwarmEvent('worker:done', {
@@ -344,6 +556,14 @@ export class SwarmDirector {
       skill: assignment.skill,
       status: outcome.status,
       durationMs: outcome.durationMs,
+    });
+    this.emitStreamEvent(opts.onEvent, 'worker:done', swarmId, {
+      workerId,
+      subagent: assignment.subagent,
+      skill: assignment.skill,
+      status: outcome.status,
+      durationMs: outcome.durationMs,
+      tokenUsage: outcome.tokenUsage,
     });
 
     return { outcome, modelUsed };
@@ -367,22 +587,18 @@ export class SwarmDirector {
       'Produce a concise, actionable final synthesis highlighting verified artifacts, guard findings, and next commands.',
     ].join('\n');
 
+    const modelWithFallback = models.fallback
+      ? models.primary.withFallbacks([models.fallback])
+      : models.primary;
+
     try {
-      const msg = await models.primary.invoke([
+      const msg = await modelWithFallback.invoke([
         new SystemMessage('You are the Vibes-Plug Swarm Director synthesizer. Combine specialist artifacts cleanly.'),
         new HumanMessage(synthesisPrompt),
       ]);
       return extractMessageText(msg);
-    } catch (primaryErr: unknown) {
-      void primaryErr;
-      if (models.fallback) {
-        try {
-          const fallbackMsg = await models.fallback.invoke([new HumanMessage(synthesisPrompt)]);
-          return extractMessageText(fallbackMsg);
-        } catch (fallbackErr: unknown) {
-          void fallbackErr;
-        }
-      }
+    } catch (err: unknown) {
+      void err;
       return workers.map((w) => `[${w.subagent}] ${w.output || w.status}`).join('\n\n');
     }
   }
@@ -544,7 +760,7 @@ export class SwarmDirector {
     const opts: ExecuteTaskOptions =
       typeof optionsOrDebug === 'boolean' ? { debug: optionsOrDebug } : optionsOrDebug;
     const debug = Boolean(opts.debug);
-    const silent = Boolean(opts.json);
+    const silent = Boolean(opts.json || opts.onEvent);
     const swarmId = crypto.randomUUID();
 
     const basePlan = await planSwarmTask(taskDescription, {
@@ -557,6 +773,13 @@ export class SwarmDirector {
 
     await publishSwarmEvent('swarm:start', {
       swarmId,
+      task: taskDescription,
+      topology: plan.topology,
+      reasoningProfile: plan.reasoningProfile,
+      mode,
+      totalWorkers: plan.subagents.length,
+    });
+    this.emitStreamEvent(opts.onEvent, 'swarm:start', swarmId, {
       task: taskDescription,
       topology: plan.topology,
       reasoningProfile: plan.reasoningProfile,
@@ -604,43 +827,82 @@ export class SwarmDirector {
 
       const specs = await loadNativeSubagentSpecs();
       const specMap = new Map<SubagentRoleId, SubagentSpec>(specs.map((s) => [s.id, s]));
-      const tools = [...getOsTools(), ...getVibesTools(), ...this.buildMcpTools()];
+      const writtenFiles = new Set<string>();
+      const osTools = getOsTools({
+        workspaceRoot: opts.workspaceRoot || process.cwd(),
+        approveMode: opts.approveMode || (silent ? 'never' : process.stdin.isTTY ? 'ask' : 'never'),
+        commandTimeoutMs: 30_000,
+        onFileWritten: (filePath) => writtenFiles.add(filePath),
+      });
+      const vibesTools = getVibesTools();
+      const mcpTools = this.buildMcpTools();
+      const specialistOpts = {
+        debug,
+        recursionLimit: opts.recursionLimit ?? 25,
+        workerTimeoutMs: opts.workerTimeoutMs ?? 120_000,
+        onEvent: opts.onEvent,
+      };
+      const maxRepairIterations = opts.maxRepairIterations ?? 1;
 
       const workers: WorkerExecutionOutcome[] = [];
       let activeModelLabel = models.primaryLabel;
+      let budgetStopReason: string | null = null;
 
       if (plan.topology === 'fan_out_fan_in') {
         spinner && (spinner.text = `[FAN-OUT] Dispatching ${plan.subagents.length} specialists in parallel...`);
         const settled = await Promise.allSettled(
           plan.subagents.map((assignment) =>
             this.runLlmSpecialist(
+              swarmId,
               assignment,
               `Task: ${taskDescription}\nFocus: ${assignment.focus}`,
               models,
               specMap,
-              tools,
-              debug
+              osTools,
+              vibesTools,
+              mcpTools,
+              writtenFiles,
+              specialistOpts
             )
           )
         );
-        for (const item of settled) {
+        settled.forEach((item, idx) => {
+          const assignment = plan.subagents[idx];
           if (item.status === 'fulfilled') {
             workers.push(item.value.outcome);
             activeModelLabel = item.value.modelUsed;
-            await setBlackboardEntry(
-              `macli:${swarmId}:${item.value.outcome.subagent}`,
-              {
-                skill: item.value.outcome.skill,
-                status: item.value.outcome.status,
-                summary: (item.value.outcome.output || '').slice(0, 600),
-              },
-              item.value.outcome.subagent
-            );
+          } else {
+            const errMsg = item.reason instanceof Error ? item.reason.message : String(item.reason);
+            workers.push({
+              workerId: `worker-${assignment.subagent}-${assignment.skill}`,
+              domain: assignment.name,
+              skill: assignment.skill,
+              subagent: assignment.subagent,
+              focus: assignment.focus,
+              thinkingBudget: assignment.thinkingBudget,
+              targetModelTier: activeModelLabel,
+              status: 'FAILED',
+              durationMs: 1,
+              output: errMsg,
+            });
           }
+        });
+        for (const outcome of workers) {
+          await setBlackboardEntry(
+            `macli:${swarmId}:${outcome.subagent}`,
+            {
+              skill: outcome.skill,
+              status: outcome.status,
+              summary: (outcome.output || '').slice(0, 600),
+            },
+            outcome.subagent
+          );
         }
       } else if (plan.topology === 'pipeline_saga') {
         let priorArtifact = 'Initial task specification';
         for (let i = 0; i < plan.subagents.length; i++) {
+          budgetStopReason = this.isBudgetExceeded(workers, opts.maxTokens, opts.maxCostUsd);
+          if (budgetStopReason) break;
           const assignment = plan.subagents[i];
           spinner &&
             (spinner.text = `[PIPELINE SAGA ${i + 1}/${plan.subagents.length}] ${assignment.subagent} (@${assignment.skill})...`);
@@ -650,12 +912,16 @@ export class SwarmDirector {
             `Previous Stage Context:\n${priorArtifact.slice(0, 2000)}`,
           ].join('\n\n');
           const res = await this.runLlmSpecialist(
+            swarmId,
             assignment,
             stagePrompt,
             models,
             specMap,
-            tools,
-            debug
+            osTools,
+            vibesTools,
+            mcpTools,
+            writtenFiles,
+            specialistOpts
           );
           workers.push(res.outcome);
           activeModelLabel = res.modelUsed;
@@ -671,15 +937,19 @@ export class SwarmDirector {
         const auditors = plan.subagents.filter((s) => s.subagent === 'quality-guardian');
 
         spinner && (spinner.text = `[CRITIC-VALIDATOR] Executing ${implementers.length} implementer(s)...`);
-        const implResults = await Promise.all(
+        let implResults = await Promise.all(
           implementers.map((assignment) =>
             this.runLlmSpecialist(
+              swarmId,
               assignment,
               `Task: ${taskDescription}\nFocus: ${assignment.focus}`,
               models,
               specMap,
-              tools,
-              debug
+              osTools,
+              vibesTools,
+              mcpTools,
+              writtenFiles,
+              specialistOpts
             )
           )
         );
@@ -688,44 +958,114 @@ export class SwarmDirector {
           activeModelLabel = res.modelUsed;
         }
 
-        const implArtifacts = implResults
-          .map((r) => `## ${r.outcome.subagent} (@${r.outcome.skill})\n${(r.outcome.output || '').slice(0, 1800)}`)
-          .join('\n\n');
+        for (let round = 0; round <= maxRepairIterations; round++) {
+          budgetStopReason = this.isBudgetExceeded(workers, opts.maxTokens, opts.maxCostUsd);
+          if (budgetStopReason) break;
 
-        spinner && (spinner.text = `[CRITIC-VALIDATOR] Running quality-guardian audit gate...`);
-        for (const auditor of auditors) {
-          const auditPrompt = [
-            `Audit and verify the implementer deliverables for task: "${taskDescription}"`,
-            `Use vibes_guard_audit and vibes_skill_dispatch to verify zero slop and full compliance.`,
-            '',
-            implArtifacts,
-          ].join('\n');
-          const res = await this.runLlmSpecialist(
-            auditor,
-            auditPrompt,
-            models,
-            specMap,
-            tools,
-            debug
+          const implArtifacts = implResults
+            .map((r) => `## ${r.outcome.subagent} (@${r.outcome.skill})\n${(r.outcome.output || '').slice(0, 1800)}`)
+            .join('\n\n');
+
+          spinner && (spinner.text = `[CRITIC-VALIDATOR] Running quality-guardian audit gate (round ${round + 1})...`);
+          const auditResults: Array<{ outcome: WorkerExecutionOutcome; modelUsed: string }> = [];
+          for (const auditor of auditors) {
+            const auditPrompt = [
+              `Audit and verify the implementer deliverables for task: "${taskDescription}"`,
+              `Use vibes_guard_audit and vibes_skill_dispatch to verify zero slop and full compliance.`,
+              `If critical issues remain, state [REPAIR_REQUIRED] and list exact fixes.`,
+              '',
+              implArtifacts,
+            ].join('\n');
+            const res = await this.runLlmSpecialist(
+              swarmId,
+              auditor,
+              auditPrompt,
+              models,
+              specMap,
+              osTools,
+              vibesTools,
+              mcpTools,
+              writtenFiles,
+              specialistOpts
+            );
+            workers.push(res.outcome);
+            auditResults.push(res);
+            activeModelLabel = res.modelUsed;
+          }
+
+          const needsRepair =
+            implResults.some((r) => r.outcome.status !== 'COMPLETED') ||
+            auditResults.some(
+              (a) =>
+                a.outcome.status !== 'COMPLETED' ||
+                (a.outcome.output || '').includes('[REPAIR_REQUIRED]')
+            );
+
+          if (!needsRepair || round === maxRepairIterations || implementers.length === 0) {
+            break;
+          }
+
+          const repairNotes = auditResults
+            .map((a) => `[${a.outcome.status}] ${(a.outcome.output || '').slice(0, 1200)}`)
+            .join('\n\n');
+          this.emitStreamEvent(opts.onEvent, 'repair:round', swarmId, {
+            round: round + 1,
+            reason: 'Quality guardian flagged issues',
+          });
+          spinner && (spinner.text = `[CRITIC-VALIDATOR] Repair round ${round + 1}/${maxRepairIterations}...`);
+
+          implResults = await Promise.all(
+            implementers.map((assignment) =>
+              this.runLlmSpecialist(
+                swarmId,
+                assignment,
+                [
+                  `Task: ${taskDescription}`,
+                  `Focus: ${assignment.focus}`,
+                  `Repair Round ${round + 1}: Address all findings below:`,
+                  repairNotes,
+                ].join('\n\n'),
+                models,
+                specMap,
+                osTools,
+                vibesTools,
+                mcpTools,
+                writtenFiles,
+                specialistOpts
+              )
+            )
           );
-          workers.push(res.outcome);
-          activeModelLabel = res.modelUsed;
+          for (const res of implResults) {
+            workers.push(res.outcome);
+            activeModelLabel = res.modelUsed;
+          }
         }
       }
 
+      budgetStopReason = budgetStopReason || this.isBudgetExceeded(workers, opts.maxTokens, opts.maxCostUsd);
       spinner && (spinner.text = '[SwarmDirector] Synthesizing final artifacts...');
-      const finalOutput = await this.synthesizeLlmOutputs(taskDescription, plan, workers, models);
-      const guardAudit = await evaluateGuardRules({
-        prompt: taskDescription,
-        code: finalOutput,
-      });
+      const finalOutput = budgetStopReason
+        ? `[BUDGET STOP] ${budgetStopReason}\n\n${workers.map((w) => `[${w.subagent}] ${w.status}`).join('\n')}`
+        : await this.synthesizeLlmOutputs(taskDescription, plan, workers, models);
+      const guardAudit = await this.evaluateWrittenOrOutputGuards(
+        'auto',
+        taskDescription,
+        finalOutput,
+        Array.from(writtenFiles)
+      );
+      const tokenUsage = mergeTokenUsage(workers.map((w) => w.tokenUsage));
 
       await publishSwarmEvent('swarm:complete', {
         swarmId,
         task: taskDescription,
         topology: plan.topology,
-        status: 'COMPLETED',
+        status: budgetStopReason ? 'BUDGET_STOPPED' : 'COMPLETED',
         mode: 'llm',
+        tokenUsage,
+      });
+      this.emitStreamEvent(opts.onEvent, 'swarm:complete', swarmId, {
+        status: budgetStopReason ? 'BUDGET_STOPPED' : 'COMPLETED',
+        tokenUsage,
       });
 
       spinner?.succeed(pc.green(pc.bold('[SwarmDirector] Multi-Agent Swarm completed.')));
@@ -736,7 +1076,7 @@ export class SwarmDirector {
       }
 
       return {
-        success: guardAudit.passed && workers.every((w) => w.status !== 'FAILED'),
+        success: !budgetStopReason && guardAudit.passed && workers.every((w) => w.status !== 'FAILED'),
         swarmId,
         mode: 'llm',
         modelUsed: activeModelLabel,
@@ -745,6 +1085,7 @@ export class SwarmDirector {
         guardAudit,
         finalOutput,
         durationMs: Math.max(1, Date.now() - startTime),
+        tokenUsage,
       };
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);

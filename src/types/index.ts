@@ -161,6 +161,20 @@ export interface SwarmExecutionPlan {
   estimatedRuntimeMs: number;
 }
 
+export interface TokenUsageSummary {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface SwarmStreamEvent {
+  type: 'swarm:start' | 'worker:dispatch' | 'worker:done' | 'repair:round' | 'swarm:complete';
+  timestamp: string;
+  swarmId: string;
+  data: Record<string, unknown>;
+}
+
 export interface WorkerExecutionOutcome {
   workerId: string;
   domain: string;
@@ -169,13 +183,14 @@ export interface WorkerExecutionOutcome {
   focus: string;
   thinkingBudget: string;
   targetModelTier: string;
-  status: string;
+  status: 'COMPLETED' | 'FAILED' | 'FLAGGED';
   criticScore?: number;
   criticVerdict?: string;
   sandboxVerified?: boolean;
   durationMs: number;
   output?: string;
   guardEvaluation?: GuardEvaluationResult;
+  tokenUsage?: TokenUsageSummary;
 }
 
 export interface SwarmExecutionResult {
@@ -188,6 +203,7 @@ export interface SwarmExecutionResult {
   guardAudit: GuardEvaluationResult | null;
   finalOutput: string;
   durationMs: number;
+  tokenUsage?: TokenUsageSummary;
 }
 
 export interface Task {

@@ -3,7 +3,9 @@
 import { Command } from 'commander';
 import 'dotenv/config';
 import { readFile, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { execFile } from 'node:child_process';
+import os from 'node:os';
 import { promisify } from 'node:util';
 import path from 'node:path';
 
@@ -33,6 +35,19 @@ import {
   resolveVibesPluginRoot,
 } from './core/vibesBridge';
 import type { ReasoningProfileId, Skill, SwarmTopology } from './types';
+import type { ApproveMode } from './core/tools/osTools';
+
+function readPackageVersion(): string {
+  try {
+    const pkgRaw = readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf-8');
+    const pkg = JSON.parse(pkgRaw) as { version?: string };
+    return pkg.version || '2.0.0';
+  } catch {
+    return '2.0.0';
+  }
+}
+
+const MACLI_VERSION = readPackageVersion();
 
 const VALID_TOPOLOGIES = new Set<SwarmTopology>([
   'fan_out_fan_in',
@@ -46,6 +61,8 @@ const VALID_REASONING_PROFILES = new Set<ReasoningProfileId>([
   'deep',
   'exhaustive',
 ]);
+
+const VALID_APPROVE_MODES = new Set<ApproveMode>(['always', 'ask', 'never']);
 
 function writeOut(line: string): void {
   process.stdout.write(`${line}\n`);
@@ -71,13 +88,13 @@ const program = new Command();
 program
   .name('macli')
   .description('Enterprise Multi-Agent Swarm Orchestrator powered by vibes-plug v4.8.0')
-  .version('2.0.0');
+  .version(MACLI_VERSION);
 
 program
   .command('init')
   .description('Initialize macli API keys and verify vibes-plug v4.8.0 integration')
   .action(async () => {
-    writeOut(pc.cyan(pc.bold('\nMacli v2.0.0 Initialization Setup\n')));
+    writeOut(pc.cyan(pc.bold(`\nMacli v${MACLI_VERSION} Initialization Setup\n`)));
 
     const response = await prompts([
       {
@@ -92,20 +109,39 @@ program
       },
     ]);
 
-    const lines: string[] = [];
+    const updates = new Map<string, string>();
     if (typeof response.googleApiKey === 'string' && response.googleApiKey.trim().length > 0) {
-      lines.push(`GOOGLE_API_KEY=${response.googleApiKey.trim()}`);
+      updates.set('GOOGLE_API_KEY', response.googleApiKey.trim());
     }
     if (
       typeof response.anthropicApiKey === 'string' &&
       response.anthropicApiKey.trim().length > 0
     ) {
-      lines.push(`ANTHROPIC_API_KEY=${response.anthropicApiKey.trim()}`);
+      updates.set('ANTHROPIC_API_KEY', response.anthropicApiKey.trim());
     }
 
-    if (lines.length > 0) {
+    if (updates.size > 0) {
       const envPath = path.join(process.cwd(), '.env');
-      await writeFile(envPath, `${lines.join('\n')}\n`, 'utf-8');
+      let existingLines: string[] = [];
+      try {
+        const existing = await readFile(envPath, 'utf-8');
+        existingLines = existing.split(/\r?\n/);
+      } catch (err: unknown) {
+        void err;
+      }
+      const mergedLines = existingLines.map((line) => {
+        const match = line.match(/^([A-Za-z_][A-Za-z0-9_]*)=/);
+        if (match && updates.has(match[1])) {
+          const val = updates.get(match[1])!;
+          updates.delete(match[1]);
+          return `${match[1]}=${val}`;
+        }
+        return line;
+      }).filter((line, idx, arr) => !(idx === arr.length - 1 && line === ''));
+      for (const [k, v] of updates.entries()) {
+        mergedLines.push(`${k}=${v}`);
+      }
+      await writeFile(envPath, `${mergedLines.join('\n')}\n`, 'utf-8');
       writeOut(pc.green(`Saved API configuration to ${envPath}`));
     } else {
       writeOut(pc.yellow('No API keys entered. macli will run in deterministic vibes-plug mode.'));
@@ -138,6 +174,11 @@ program
   .argument('<task>', 'The task to execute')
   .option('-t, --topology <topology>', 'Swarm topology: fan_out_fan_in | pipeline_saga | critic_validator')
   .option('-r, --reasoning <profile>', 'Reasoning profile: speed | balanced | deep | exhaustive')
+  .option('--approve <mode>', 'OS tool approval mode: always | ask | never')
+  .option('--max-tokens <count>', 'Stop swarm execution if total tokens reach this budget')
+  .option('--max-cost <usd>', 'Stop swarm execution if estimated cost (USD) reaches this budget')
+  .option('--max-repairs <count>', 'Max critic_validator repair rounds (default: 1)')
+  .option('--stream', 'Emit real-time NDJSON swarm lifecycle events to stdout')
   .option('--deterministic', 'Execute using deterministic vibes-plug SaaT engine without external LLM calls')
   .option('--json', 'Output machine-readable JSON result')
   .option('--with-vibes-mcp', 'Connect MCP servers declared in vibes-plug/mcp.json')
@@ -162,10 +203,18 @@ program
       );
       process.exit(1);
     }
+    if (options.approve && !VALID_APPROVE_MODES.has(options.approve)) {
+      writeErr(
+        pc.red(
+          `Invalid approve mode "${options.approve}". Allowed: ${Array.from(VALID_APPROVE_MODES).join(', ')}`
+        )
+      );
+      process.exit(1);
+    }
 
-    const silent = Boolean(options.json);
+    const silent = Boolean(options.json || options.stream);
     if (!silent) {
-      writeOut(pc.cyan(pc.bold('\nStarting macli Swarm v2.0.0...')));
+      writeOut(pc.cyan(pc.bold(`\nStarting macli Swarm v${MACLI_VERSION}...`)));
       writeOut(`${pc.blue('Task:')} ${task}\n`);
     }
 
@@ -200,8 +249,8 @@ program
         const appData =
           process.env.APPDATA ||
           (process.platform === 'darwin'
-            ? path.join(process.env.HOME || '', 'Library', 'Application Support')
-            : '/var/local');
+            ? path.join(os.homedir(), 'Library', 'Application Support')
+            : path.join(os.homedir(), '.config'));
         claudeConfigPath = path.resolve(appData, 'Claude', 'claude_desktop_config.json');
       }
 
@@ -212,21 +261,25 @@ program
 
       const serverEntries = Object.entries(mcpServersToConnect);
       if (serverEntries.length > 0) {
-        if (spinner) spinner.text = `Connecting ${serverEntries.length} MCP server(s)...`;
-        for (const [serverName, config] of serverEntries) {
-          const client = await mcpManager.connectServer(serverName, config);
-          if (client) {
+        if (spinner) spinner.text = `Connecting ${serverEntries.length} MCP server(s) in parallel...`;
+        const connected = await Promise.allSettled(
+          serverEntries.map(async ([serverName, config]) => {
+            const client = await mcpManager.connectServer(serverName, config);
+            if (!client) return [];
             const mcpTools = await mcpManager.getTools(serverName);
-            for (const tool of mcpTools) {
-              skills.push({
-                id: `mcp-${serverName}-${tool.name}`,
-                name: tool.name,
-                description: tool.description || `MCP Tool from ${serverName}`,
-                source: 'mcp_server',
-                mcpServerName: serverName,
-                mcpToolArgsSchema: tool.inputSchema,
-              });
-            }
+            return mcpTools.map((tool) => ({
+              id: `mcp-${serverName}-${tool.name}`,
+              name: tool.name,
+              description: tool.description || `MCP Tool from ${serverName}`,
+              source: 'mcp_server' as const,
+              mcpServerName: serverName,
+              mcpToolArgsSchema: tool.inputSchema,
+            }));
+          })
+        );
+        for (const item of connected) {
+          if (item.status === 'fulfilled') {
+            skills.push(...item.value);
           }
         }
       }
@@ -237,18 +290,28 @@ program
         spinner?.succeed(pc.green(`Loaded ${skills.length} skill(s) into Swarm Arsenal.`));
       }
 
+      const maxTokens = options.maxTokens ? Number(options.maxTokens) : undefined;
+      const maxCostUsd = options.maxCost ? Number(options.maxCost) : undefined;
+      const maxRepairIterations = options.maxRepairs ? Number(options.maxRepairs) : undefined;
+
       const director = new SwarmDirector(skills, mcpManager);
       const result = await director.executeTask(task, {
         debug: Boolean(options.debug),
         topology: options.topology,
         reasoning: options.reasoning,
         deterministic: Boolean(options.deterministic),
-        json: silent,
+        json: Boolean(options.json),
+        workspaceRoot: path.resolve(options.dir),
+        approveMode: options.approve,
+        maxTokens: Number.isFinite(maxTokens) ? maxTokens : undefined,
+        maxCostUsd: Number.isFinite(maxCostUsd) ? maxCostUsd : undefined,
+        maxRepairIterations: Number.isFinite(maxRepairIterations) ? maxRepairIterations : undefined,
+        onEvent: options.stream ? (ev) => writeOut(JSON.stringify(ev)) : undefined,
       });
 
       await mcpManager.disconnectAll();
 
-      if (silent) {
+      if (options.json) {
         writeOut(JSON.stringify(result, null, 2));
       }
       if (!result.success) {
@@ -462,8 +525,11 @@ program
     ]);
 
     const report = {
-      status: pluginInstalled && globalSkills.length >= 178 ? 'healthy' : 'degraded',
-      macliVersion: '2.0.0',
+      status:
+        pluginInstalled && subagents.length > 0 && slicesMeta.totalSkills > 0
+          ? 'healthy'
+          : 'degraded',
+      macliVersion: MACLI_VERSION,
       nodeVersion: process.version,
       vibesPluginRoot: pluginRoot,
       vibesPluginInstalled: pluginInstalled,
@@ -486,7 +552,7 @@ program
       return;
     }
 
-    writeOut(pc.cyan(pc.bold('\nMacli v2.0.0 + Vibes-Plug Diagnostic Report\n')));
+    writeOut(pc.cyan(pc.bold(`\nMacli v${MACLI_VERSION} + Vibes-Plug Diagnostic Report\n`)));
     writeOut(`  Status               : ${report.status === 'healthy' ? pc.green('HEALTHY') : pc.yellow('DEGRADED')}`);
     writeOut(`  Vibes-Plug Root      : ${report.vibesPluginRoot}`);
     writeOut(`  Skills Loaded        : ${report.skillsLoaded}`);

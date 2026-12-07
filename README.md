@@ -64,7 +64,7 @@ flowchart TD
 npm install -g @roedyrustam/macli
 ```
 
-Requires Node.js `>= 18.0.0` (verified on Node.js 18, 20, and 22).
+Requires Node.js `>= 20.0.0` (verified on Node.js 20, 22, and 24).
 
 ---
 
@@ -92,6 +92,11 @@ macli run "Verify SaaS billing contract" --deterministic --json
 **Options for `macli run`:**
 - `-t, --topology <topology>`: `fan_out_fan_in` | `pipeline_saga` | `critic_validator`
 - `-r, --reasoning <profile>`: `speed` | `balanced` | `deep` | `exhaustive`
+- `--approve <mode>`: OS tool approval mode (`always` | `ask` | `never`)
+- `--max-tokens <count>`: Stop swarm execution if total token budget is reached
+- `--max-cost <usd>`: Stop swarm execution if estimated cost (USD) is reached
+- `--max-repairs <count>`: Max `critic_validator` repair rounds (default: `1`)
+- `--stream`: Emit real-time NDJSON swarm lifecycle events to stdout
 - `--deterministic`: Run deterministic `vibes-plug` SaaT & Swarm engine without external LLM calls
 - `--json`: Output structured JSON telemetry and worker results
 - `--with-vibes-mcp`: Auto-connect MCP servers declared in `vibes-plug/mcp.json`

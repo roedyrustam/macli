@@ -8,6 +8,7 @@
   },
   "files": [
     "dist",
+    "scripts/auto-topics.mjs",
     "README.md",
     "BLUEPRINT.md",
     "LICENSE"
@@ -17,7 +18,8 @@
     "typecheck": "tsc --noEmit",
     "start": "node dist/index.js",
     "dev": "tsc --watch",
-    "test": "npm run build && node --test dist/test/macli.test.js",
+    "test:unit": "npm run build && node --test dist/test/unit.test.js",
+    "test": "npm run build && node --test dist/test/unit.test.js dist/test/macli.test.js",
     "repo:topics": "node scripts/auto-topics.mjs --sync",
     "repo:topics:dry": "node scripts/auto-topics.mjs --dry-run",
     "prepublishOnly": "npm run build"
@@ -55,12 +57,11 @@
   "author": "Roedy Rustam (https://github.com/roedyrustam)",
   "license": "MIT",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.2.0",
     "@types/prompts": "^2.4.9",
-    "ts-node": "^10.9.2",
     "tsx": "^4.17.0",
     "typescript": "^7.0.2"
   },
