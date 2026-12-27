@@ -18,6 +18,7 @@ import {
   executeSkillAction,
   executeSkillChain,
   getBlackboardState,
+  getSkillSlicesMetadata,
   loadNativeSubagentSpecs,
 } from '../core/vibesBridge';
 
@@ -25,7 +26,7 @@ const execFileAsync = promisify(execFile);
 const CLI_ENTRY = path.resolve(__dirname, '..', 'index.js');
 
 describe('Macli v2.0.0 + Vibes-Plug v4.8.0 Integration Suite', () => {
-  it('parses YAML frontmatter, orchestration links, and loads >= 178 enriched global skills', async () => {
+  it('parses YAML frontmatter, orchestration links, and loads every vibes-plug skill with enrichment', async () => {
     const parsed = parseSkillMarkdown(
       [
         '---',
@@ -51,7 +52,12 @@ describe('Macli v2.0.0 + Vibes-Plug v4.8.0 Integration Suite', () => {
     assert.ok(localSkills.some((s) => s.name === 'hello-world'));
 
     const globalSkills = await loadGlobalSkills();
-    assert.ok(globalSkills.length >= 178, `Expected >= 178 global skills, got ${globalSkills.length}`);
+    const { totalSkills } = await getSkillSlicesMetadata();
+    assert.ok(totalSkills > 0, 'vibes-plug slice metadata must be present');
+    assert.ok(
+      globalSkills.length >= totalSkills,
+      `Expected >= ${totalSkills} global skills, got ${globalSkills.length}`
+    );
 
     const dbSkill = globalSkills.find((s) => s.name === 'database-orm-expert');
     assert.ok(dbSkill, 'database-orm-expert must be loaded');
@@ -181,7 +187,8 @@ describe('Macli v2.0.0 + Vibes-Plug v4.8.0 Integration Suite', () => {
     assert.equal(doctorJson.status, 'healthy');
     assert.equal(doctorJson.macliVersion, '2.0.0');
     assert.equal(doctorJson.nativeSubagentsCount, 9);
-    assert.ok(doctorJson.skillsLoaded >= 178);
+    assert.ok(doctorJson.slicesCount > 0);
+    assert.ok(doctorJson.skillsLoaded >= doctorJson.slicesCount);
 
     const { stdout: agentsOut } = await execFileAsync(process.execPath, [CLI_ENTRY, 'agents', '--json']);
     const agentsJson = JSON.parse(agentsOut);

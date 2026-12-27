@@ -231,7 +231,9 @@ async function main() {
     const prevKeywords = JSON.stringify(pkg.keywords || []);
     const newKeywords = JSON.stringify(topics);
 
-    if (prevKeywords !== newKeywords) {
+    if (isDryRun) {
+      console.log('\n[Dry Run] Leaving package.json keywords unchanged.');
+    } else if (prevKeywords !== newKeywords) {
       pkg.keywords = topics;
       await writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf-8');
       console.log(`\n✔ Synchronized package.json keywords with canonical topics.`);
