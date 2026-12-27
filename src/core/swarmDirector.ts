@@ -33,6 +33,7 @@ import {
   evaluateGuardRules,
   executeSkillAction,
   fetchSkillCompactSlice,
+  isVibesPluginInstalled,
   loadNativeSubagentSpecs,
   planSwarmTask,
   publishSwarmEvent,
@@ -334,6 +335,28 @@ export class SwarmDirector {
     return mcpTools;
   }
 
+  /**
+   * Binds tools to each model *before* composing the fallback chain: the chain returned by
+   * `withFallbacks()` has no `bindTools`, so LangGraph cannot bind tools to it afterwards.
+   */
+  private buildToolModel(models: ModelResolution, tools: StructuredToolInterface[]) {
+    const bind = (model: BaseChatModel) => {
+      if (!model.bindTools) {
+        throw new Error(`Model ${model.getName()} does not support tool calling.`);
+      }
+      return model.bindTools(tools);
+    };
+    const primary = bind(models.primary);
+    return models.fallback ? primary.withFallbacks([bind(models.fallback)]) : primary;
+  }
+
+  /** The Blackboard lives in vibes-plug, so persisting to it is optional for LLM runs. */
+  private async recordOnBlackboard(key: string, value: unknown, author: string): Promise<void> {
+    if (await isVibesPluginInstalled()) {
+      await setBlackboardEntry(key, value, author);
+    }
+  }
+
   private async buildSpecialistPrompt(
     assignment: SubagentAssignment,
     specMap: Map<SubagentRoleId, SubagentSpec>
@@ -488,10 +511,6 @@ export class SwarmDirector {
       skill: assignment.skill,
     });
 
-    const modelWithFallback = models.fallback
-      ? models.primary.withFallbacks([models.fallback])
-      : models.primary;
-
     let modelUsed = models.primaryLabel;
     let outputText = '';
     let status: WorkerExecutionOutcome['status'] = 'COMPLETED';
@@ -499,8 +518,10 @@ export class SwarmDirector {
     const filesBefore = new Set(writtenFiles);
 
     try {
+      const toolModel = this.buildToolModel(models, workerTools);
       const agent = createReactAgent({
-        llm: modelWithFallback as unknown as BaseChatModel,
+        // Passed as a function so LangGraph uses the pre-bound fallback chain as-is.
+        llm: () => toolModel,
         tools: workerTools,
         prompt: systemPrompt,
         checkpointer: this.checkpointer,
@@ -514,7 +535,9 @@ export class SwarmDirector {
         }
       );
       outputText = extractMessageText(result.messages[result.messages.length - 1]);
-      tokenUsage = extractTokenUsage(result.messages, modelUsed);
+      // The checkpointer replays earlier rounds, so only count messages from this invocation.
+      const turnStart = result.messages.map((m) => m.getType()).lastIndexOf('human');
+      tokenUsage = extractTokenUsage(result.messages.slice(turnStart + 1), modelUsed);
     } catch (err: unknown) {
       status = 'FAILED';
       outputText = err instanceof Error ? err.message : String(err);
@@ -832,9 +855,12 @@ export class SwarmDirector {
         workspaceRoot: opts.workspaceRoot || process.cwd(),
         approveMode: opts.approveMode || (silent ? 'never' : process.stdin.isTTY ? 'ask' : 'never'),
         commandTimeoutMs: 30_000,
+        // Keep the spinner from redrawing over the approval question.
+        onPromptStart: () => spinner?.stop(),
+        onPromptEnd: () => spinner?.start(),
         onFileWritten: (filePath) => writtenFiles.add(filePath),
       });
-      const vibesTools = getVibesTools();
+      const vibesTools = getVibesTools(opts.workspaceRoot);
       const mcpTools = this.buildMcpTools();
       const specialistOpts = {
         debug,
@@ -888,7 +914,7 @@ export class SwarmDirector {
           }
         });
         for (const outcome of workers) {
-          await setBlackboardEntry(
+          await this.recordOnBlackboard(
             `macli:${swarmId}:${outcome.subagent}`,
             {
               skill: outcome.skill,
@@ -926,7 +952,7 @@ export class SwarmDirector {
           workers.push(res.outcome);
           activeModelLabel = res.modelUsed;
           priorArtifact = res.outcome.output || res.outcome.status;
-          await setBlackboardEntry(
+          await this.recordOnBlackboard(
             `macli:${swarmId}:stage-${i + 1}`,
             { subagent: assignment.subagent, status: res.outcome.status },
             assignment.subagent

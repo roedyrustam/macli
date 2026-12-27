@@ -5,6 +5,21 @@ All notable changes to `@roedyrustam/macli` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- LLM mode failed for every specialist with `llm must define bindTools method`; tools are now bound to each model before the fallback chain is composed.
+- LLM mode no longer aborts when `vibes-plug` is not installed (Blackboard writes are skipped).
+- Token and cost budgets no longer double-count earlier rounds during `critic_validator` repairs.
+- Approval questions from parallel specialists are asked one at a time, with the spinner paused.
+- `repo topics --dry-run` no longer rewrites `package.json`.
+- Integration tests no longer hardcode 178 skills, so they pass against `vibes-plug` 6.0.0 (160 skills).
+
+### Security
+- Symlinks (including dangling ones) can no longer be used to read or write outside the workspace.
+- `file_reader` refuses `.env` files, and `bash_executor` no longer inherits `GOOGLE_API_KEY` / `ANTHROPIC_API_KEY`.
+- `file_path` arguments of the vibes-plug tools are confined to the workspace.
+
 ## [2.0.0] - 2026-11-15
 
 ### Added

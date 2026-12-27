@@ -1,6 +1,6 @@
 import { DynamicStructuredTool } from '@langchain/core/tools';
 import { exec } from 'node:child_process';
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import prompts from 'prompts';
@@ -16,6 +16,8 @@ export interface OsToolsOptions {
   approveMode?: ApproveMode;
   commandTimeoutMs?: number;
   onFileWritten?: (filePath: string) => void;
+  onPromptStart?: () => void;
+  onPromptEnd?: () => void;
 }
 
 const DANGEROUS_COMMAND_PATTERNS: RegExp[] = [
@@ -31,6 +33,17 @@ const SENSITIVE_WRITE_PATTERNS: RegExp[] = [
   /(?:^|[\\/])\.git(?:[\\/]|$)/i,
   /(?:^|[\\/])\.env(?:\.[^\\/]+)?$/i,
 ];
+
+// Secrets the model must not read; `.env.example` is a template and stays readable.
+const SENSITIVE_READ_PATTERNS: RegExp[] = [/(?:^|[\\/])\.env(?!\.example$)(?:\.[^\\/]+)?$/i];
+
+const SECRET_ENV_VARS = new Set(['GOOGLE_API_KEY', 'ANTHROPIC_API_KEY']);
+
+function commandEnv(): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => !SECRET_ENV_VARS.has(name.toUpperCase()))
+  );
+}
 
 function isWithinRoot(root: string, target: string): boolean {
   const rel = path.relative(root, target);
@@ -53,42 +66,72 @@ export async function resolveSafeWorkspacePath(
     throw new Error(`Path "${filePath}" escapes workspace root "${resolvedRoot}".`);
   }
 
-  // Verify realpath of existing target or nearest existing ancestor to prevent symlink escapes.
+  // Resolve symlinks on the target, or on its nearest existing ancestor, to prevent escapes.
   let probe = candidate;
-  while (true) {
+  let realProbe: string | null = null;
+  while (realProbe === null) {
     try {
-      const realProbe = await realpath(probe);
-      if (!isWithinRoot(resolvedRoot, realProbe)) {
-        throw new Error(`Symlink "${filePath}" resolves outside workspace root "${resolvedRoot}".`);
-      }
-      break;
+      realProbe = await realpath(probe);
     } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code && code !== 'ENOENT') {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
         throw err;
       }
+      // A dangling symlink reports ENOENT, yet writing to it would create its target.
+      const link = await lstat(probe).catch(() => null);
+      if (link?.isSymbolicLink()) {
+        throw new Error(`Symlink "${filePath}" points to a missing target and was rejected.`);
+      }
       const parent = path.dirname(probe);
-      if (parent === probe) break;
+      if (parent === probe) return candidate;
       probe = parent;
     }
   }
 
-  return candidate;
+  const realTarget = path.join(realProbe, path.relative(probe, candidate));
+  if (!isWithinRoot(resolvedRoot, realTarget)) {
+    throw new Error(`Symlink "${filePath}" resolves outside workspace root "${resolvedRoot}".`);
+  }
+  return realTarget;
 }
 
-async function requestApproval(actionLabel: string, approveMode: ApproveMode): Promise<boolean> {
+/** Resolves a path for reading: inside the workspace and not a secrets file. */
+export async function resolveReadablePath(filePath: string, workspaceRoot: string): Promise<string> {
+  const targetPath = await resolveSafeWorkspacePath(filePath, workspaceRoot);
+  if (SENSITIVE_READ_PATTERNS.some((p) => p.test(filePath) || p.test(targetPath))) {
+    throw new Error(`[SECURITY BLOCKED] Refusing to read protected path: ${filePath}`);
+  }
+  return targetPath;
+}
+
+// Parallel specialists share one terminal, so approval questions are asked one at a time.
+let approvalQueue: Promise<unknown> = Promise.resolve();
+
+async function requestApproval(
+  actionLabel: string,
+  approveMode: ApproveMode,
+  hooks: Pick<OsToolsOptions, 'onPromptStart' | 'onPromptEnd'>
+): Promise<boolean> {
   if (approveMode === 'always') return true;
   if (approveMode === 'never') return false;
   if (!process.stdin.isTTY) {
     return false;
   }
-  const res = await prompts({
-    type: 'confirm',
-    name: 'approved',
-    message: `[Approval Required] Allow ${actionLabel}?`,
-    initial: false,
+  const answer = approvalQueue.then(async () => {
+    hooks.onPromptStart?.();
+    try {
+      const res = await prompts({
+        type: 'confirm',
+        name: 'approved',
+        message: `[Approval Required] Allow ${actionLabel}?`,
+        initial: false,
+      });
+      return Boolean(res.approved);
+    } finally {
+      hooks.onPromptEnd?.();
+    }
   });
-  return Boolean(res.approved);
+  approvalQueue = answer.catch(() => undefined);
+  return answer;
 }
 
 /**
@@ -114,7 +157,7 @@ export function createOsTools(options: OsToolsOptions = {}) {
         }
       }
 
-      const approved = await requestApproval(`shell command: "${command}"`, approveMode);
+      const approved = await requestApproval(`shell command: "${command}"`, approveMode, options);
       if (!approved) {
         return `[APPROVAL DENIED] Command execution blocked (approveMode=${approveMode}). Pass --approve always to allow non-interactive execution.`;
       }
@@ -123,6 +166,7 @@ export function createOsTools(options: OsToolsOptions = {}) {
         process.stderr.write(`\n[OS Tool] Executing command: ${command}\n`);
         const { stdout, stderr } = await execAsync(command, {
           cwd: workspaceRoot,
+          env: commandEnv(),
           timeout: commandTimeoutMs,
           maxBuffer: 2 * 1024 * 1024,
         });
@@ -143,7 +187,7 @@ export function createOsTools(options: OsToolsOptions = {}) {
     }),
     func: async ({ filePath }) => {
       try {
-        const targetPath = await resolveSafeWorkspacePath(filePath, workspaceRoot);
+        const targetPath = await resolveReadablePath(filePath, workspaceRoot);
         process.stderr.write(`\n[OS Tool] Reading file: ${filePath}\n`);
         const content = await readFile(targetPath, 'utf-8');
         return content.substring(0, 12000);
@@ -171,7 +215,7 @@ export function createOsTools(options: OsToolsOptions = {}) {
           }
         }
 
-        const approved = await requestApproval(`file write: "${filePath}" (${content.length} bytes)`, approveMode);
+        const approved = await requestApproval(`file write: "${filePath}" (${content.length} bytes)`, approveMode, options);
         if (!approved) {
           return `[APPROVAL DENIED] File write blocked (approveMode=${approveMode}). Pass --approve always to allow non-interactive writes.`;
         }
