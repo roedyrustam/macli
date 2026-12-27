@@ -25,7 +25,7 @@ import {
 const execFileAsync = promisify(execFile);
 const CLI_ENTRY = path.resolve(__dirname, '..', 'index.js');
 
-describe('Macli v2.0.0 + Vibes-Plug v4.8.0 Integration Suite', () => {
+describe('Macli v2.0.0 + Vibes-Plug Integration Suite', () => {
   it('parses YAML frontmatter, orchestration links, and loads every vibes-plug skill with enrichment', async () => {
     const parsed = parseSkillMarkdown(
       [

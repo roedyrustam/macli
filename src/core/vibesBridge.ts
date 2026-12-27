@@ -162,7 +162,7 @@ export async function getSkillSlicesMetadata(): Promise<{
       slices?: Record<string, SkillSlice>;
     };
     return {
-      version: parsed.version || '4.8.0',
+      version: parsed.version || 'unknown',
       totalSkills: parsed.totalSkills || Object.keys(parsed.slices || {}).length,
       totalCodeBlueprints: parsed.totalCodeBlueprints || 0,
     };
@@ -291,7 +291,7 @@ export async function fetchSkillCompactSlice(skillName: string): Promise<SkillSl
 }
 
 /**
- * Evaluates deterministic AST/Regex guard rules across the 178-skill guardrail engine.
+ * Evaluates deterministic AST/Regex guard rules using the vibes-plug guardrail engine.
  */
 export async function evaluateGuardRules(params: {
   skill?: string;

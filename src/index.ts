@@ -87,12 +87,12 @@ const program = new Command();
 
 program
   .name('macli')
-  .description('Enterprise Multi-Agent Swarm Orchestrator powered by vibes-plug v4.8.0')
+  .description('Enterprise Multi-Agent Swarm Orchestrator powered by vibes-plug')
   .version(MACLI_VERSION);
 
 program
   .command('init')
-  .description('Initialize macli API keys and verify vibes-plug v4.8.0 integration')
+  .description('Initialize macli API keys and verify vibes-plug integration')
   .action(async () => {
     writeOut(pc.cyan(pc.bold(`\nMacli v${MACLI_VERSION} Initialization Setup\n`)));
 
@@ -336,7 +336,7 @@ const skillCmd = program
 
 skillCmd
   .command('exec')
-  .description('Execute a deterministic SaaT action on any of the 178 skills or "auto"')
+  .description('Execute a deterministic SaaT action on any vibes-plug skill or "auto"')
   .argument('<skill>', 'Skill slug or "auto"')
   .argument('<action>', 'Action (audit, eval, verify, generate, fuzz, optimize, slice, blueprint, extract-code, rules, health, budget)')
   .option('-f, --file <path>', 'Target file path to evaluate')
@@ -418,7 +418,7 @@ skillCmd
 
 skillCmd
   .command('slice')
-  .description('Inspect the pre-compiled <350-token micro-slice for a skill')
+  .description('Inspect the pre-compiled micro-slice for a skill')
   .argument('<skill>', 'Skill slug')
   .option('--json', 'Output JSON')
   .action(async (skill: string, options) => {
@@ -445,7 +445,7 @@ skillCmd
 
 skillCmd
   .command('guard')
-  .description('Evaluate 356+ deterministic AST/Regex guard rules against a file')
+  .description('Evaluate deterministic AST/Regex guard rules against a file')
   .argument('<filePath>', 'Path to target file')
   .option('-s, --skill <skill>', 'Force evaluation for a specific skill slug')
   .option('--json', 'Output JSON')
@@ -511,7 +511,7 @@ program
 
 program
   .command('doctor')
-  .description('Verify macli v2.0.0 runtime and vibes-plug v4.8.0 ecosystem health')
+  .description('Verify macli v2.0.0 runtime and vibes-plug ecosystem health')
   .option('--json', 'Output JSON')
   .action(async (options) => {
     const pluginRoot = resolveVibesPluginRoot();

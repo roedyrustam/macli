@@ -10,7 +10,7 @@
 [![Model Context Protocol](https://img.shields.io/badge/MCP-Compatible-6B4FBB)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 
-**Macli** is a TypeScript CLI and multi-agent swarm orchestrator built on **LangGraph**, **Adaptive Model Cascading (Google Gemini & Anthropic Claude)**, **Model Context Protocol (MCP)**, and deep native integration with **`vibes-plug` v4.8.0**.
+**Macli** is a TypeScript CLI and multi-agent swarm orchestrator built on **LangGraph**, **Adaptive Model Cascading (Google Gemini & Anthropic Claude)**, **Model Context Protocol (MCP)**, and deep native integration with **`vibes-plug`** (tested with 6.0.0).
 
 [Installation](#installation) • [Initialization](#initialization) • [CLI Usage](#cli-usage) • [Architecture](#architecture--development) • [Community](#community-security--contributing)
 
@@ -25,9 +25,9 @@
   - `fan_out_fan_in`: Parallel specialist execution with shared Blackboard synthesis.
   - `pipeline_saga`: Sequential staged execution forwarding prior stage artifacts.
   - `critic_validator`: Implementer execution gated by `quality-guardian` deterministic verification.
-- **178 Guarded Skills & Pre-Compiled Micro-Slices**: Parses YAML frontmatter, orchestration graph links, and `<350`-token micro-slices from `vibes-plug/.skill-slices.json` (`1,199` code blueprints).
-- **Universal Skill-as-a-Tool (SaaT) Dispatcher**: Deterministic execution of skill actions (`audit`, `eval`, `verify`, `generate`, `fuzz`, `optimize`, `slice`, `blueprint`, `extract-code`, `rules`, `health`, `budget`) and Autonomous Skill Composition Chains (`saas-launch-gate`, `ai-agent-hardening`, `fintech-settlement-gate`, `cloud-release-gate`, `frontend-ui-polish`, `rea-binary-audit-gate`, `spatial-3d-webgpu-gate`, `local-first-sync-gate`, `formal-neurosymbolic-gate`).
-- **366 Deterministic AST/Regex Guard Rules**: Automatically audits code written via `file_writer` or inspected via `macli skill guard`.
+- **160 Guarded Skills & Pre-Compiled Micro-Slices**: Parses YAML frontmatter, orchestration graph links, and compact micro-slices from `vibes-plug/.skill-slices.json` (`889` code blueprints).
+- **Universal Skill-as-a-Tool (SaaT) Dispatcher**: Deterministic execution of skill actions (`audit`, `eval`, `verify`, `generate`, `fuzz`, `optimize`, `slice`, `blueprint`, `extract-code`, `rules`, `health`, `budget`) and Autonomous Skill Composition Chains (`saas-launch-gate`, `ai-agent-hardening`, `fintech-settlement-gate`, `cloud-release-gate`, `frontend-ui-polish`, `rea-binary-audit-gate`, `spatial-3d-webgpu-gate`, `local-first-sync-gate`, `formal-neurosymbolic-gate`, `sovereign-commerce-gate`, `generative-ui-gate`, `zero-trust-api-gate`).
+- **385 Deterministic AST/Regex Guard Rules**: Automatically audits code written via `file_writer` or inspected via `macli skill guard`.
 - **Adaptive Model Cascade & Deterministic Mode**: Routes across `speed`, `balanced`, `deep`, and `exhaustive` reasoning profiles on Gemini/Anthropic with automatic fallback, and supports `--deterministic` execution without requiring LLM API keys.
 - **MCP Integration**: Loads `claude_desktop_config.json` and optionally `vibes-plug/mcp.json` (`--with-vibes-mcp`) with `${PLUGIN_ROOT}` resolution.
 
@@ -51,7 +51,7 @@ flowchart TD
     Subagents --> VibesTools["Vibes-Plug SaaT & Guardrails (vibesBridge.ts / vibesTools.ts)"]
     Subagents --> McpClient["McpClientManager (src/core/mcpClient.ts)"]
 
-    VibesTools --> Guards["366 Deterministic AST/Regex Guard Rules"]
+    VibesTools --> Guards["385 Deterministic AST/Regex Guard Rules"]
     VibesTools --> Blackboard["Shared Blackboard (.agents/memory/blackboard_state.json)"]
     Subagents --> Result["Synthesized Swarm Report / --json Telemetry"]
 ```
@@ -144,7 +144,8 @@ See [BLUEPRINT.md](./BLUEPRINT.md) for the internal component design and executi
 
 ```bash
 npm run build
-npm test
+npm run test:unit   # hermetic, no vibes-plug needed
+VIBES_PLUG_ROOT=/path/to/vibes-plug npm test   # adds the integration suite
 ```
 
 ---

@@ -25,7 +25,7 @@ function createFileTools(workspaceRoot: string) {
   const vibesSkillDispatchTool = new DynamicStructuredTool({
     name: 'vibes_skill_dispatch',
     description:
-      'Execute a deterministic Skill-as-a-Tool (SaaT) action (audit, eval, verify, generate, fuzz, optimize, slice, blueprint, extract-code, rules, health, budget) across any of the 178 vibes-plug skills or "auto".',
+      'Execute a deterministic Skill-as-a-Tool (SaaT) action (audit, eval, verify, generate, fuzz, optimize, slice, blueprint, extract-code, rules, health, budget) across any vibes-plug skill or "auto".',
     schema: z.object({
       skill: z
         .string()
@@ -53,7 +53,7 @@ function createFileTools(workspaceRoot: string) {
   const vibesSkillChainTool = new DynamicStructuredTool({
     name: 'vibes_skill_chain',
     description:
-      'Execute an Autonomous Skill Composition Chain (e.g. saas-launch-gate, ai-agent-hardening, fintech-settlement-gate, cloud-release-gate, frontend-ui-polish, rea-binary-audit-gate, spatial-3d-webgpu-gate, local-first-sync-gate, formal-neurosymbolic-gate).',
+      'Execute an Autonomous Skill Composition Chain (e.g. saas-launch-gate, ai-agent-hardening, fintech-settlement-gate, cloud-release-gate, frontend-ui-polish, rea-binary-audit-gate, spatial-3d-webgpu-gate, local-first-sync-gate, sovereign-commerce-gate, generative-ui-gate, zero-trust-api-gate, formal-neurosymbolic-gate).',
     schema: z.object({
       recipe: z.string().describe('Chain recipe identifier'),
       payload: z
@@ -70,7 +70,7 @@ function createFileTools(workspaceRoot: string) {
   const vibesGuardAuditTool = new DynamicStructuredTool({
     name: 'vibes_guard_audit',
     description:
-      'Evaluate code or a file against the 356+ deterministic AST/Regex guard rules in vibes-plug skill-rules-engine.',
+      'Evaluate code or a file against the deterministic AST/Regex guard rules in vibes-plug skill-rules-engine.',
     schema: z.object({
       filePath: z.string().optional().describe('Optional path to a file on disk to inspect'),
       code: z.string().optional().describe('Source code snippet to evaluate'),

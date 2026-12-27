@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Aligned with `vibes-plug` 6.0.0: CLI help and tool descriptions no longer hardcode versions or counts, docs are updated, and the three new chain recipes are listed.
+- CI now runs the integration suite against a pinned `vibes-plug` commit.
+
 ### Fixed
 - LLM mode failed for every specialist with `llm must define bindTools method`; tools are now bound to each model before the fallback chain is composed.
 - LLM mode no longer aborts when `vibes-plug` is not installed (Blackboard writes are skipped).

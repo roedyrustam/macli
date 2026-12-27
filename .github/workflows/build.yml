@@ -40,3 +40,29 @@ jobs:
         npm run test:unit
         node dist/index.js --version
         node dist/index.js --help
+
+  integration:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+
+    # Pinned so upstream changes are picked up deliberately; bump the ref to upgrade.
+    - name: Check out vibes-plug
+      uses: actions/checkout@v7
+      with:
+        repository: roedyrustam/vibes-plug
+        ref: d3586d855c87c506694ac6e0d4f890bd28237d29
+        path: .vibes-plug
+
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 22.x
+        cache: 'npm'
+
+    - run: npm ci
+
+    - name: Run unit and integration suites
+      env:
+        VIBES_PLUG_ROOT: ${{ github.workspace }}/.vibes-plug
+      run: npm test
