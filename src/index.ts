@@ -41,9 +41,9 @@ function readPackageVersion(): string {
   try {
     const pkgRaw = readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf-8');
     const pkg = JSON.parse(pkgRaw) as { version?: string };
-    return pkg.version || '2.0.0';
+    return pkg.version || 'unknown';
   } catch {
-    return '2.0.0';
+    return 'unknown';
   }
 }
 
@@ -511,7 +511,7 @@ program
 
 program
   .command('doctor')
-  .description('Verify macli v2.0.0 runtime and vibes-plug ecosystem health')
+  .description('Verify macli runtime and vibes-plug ecosystem health')
   .option('--json', 'Output JSON')
   .action(async (options) => {
     const pluginRoot = resolveVibesPluginRoot();

@@ -25,7 +25,7 @@ import {
 const execFileAsync = promisify(execFile);
 const CLI_ENTRY = path.resolve(__dirname, '..', 'index.js');
 
-describe('Macli v2.0.0 + Vibes-Plug Integration Suite', () => {
+describe('Macli + Vibes-Plug Integration Suite', () => {
   it('parses YAML frontmatter, orchestration links, and loads every vibes-plug skill with enrichment', async () => {
     const parsed = parseSkillMarkdown(
       [
@@ -185,7 +185,7 @@ describe('Macli v2.0.0 + Vibes-Plug Integration Suite', () => {
     const { stdout: doctorOut } = await execFileAsync(process.execPath, [CLI_ENTRY, 'doctor', '--json']);
     const doctorJson = JSON.parse(doctorOut);
     assert.equal(doctorJson.status, 'healthy');
-    assert.equal(doctorJson.macliVersion, '2.0.0');
+    assert.match(doctorJson.macliVersion, /^\d+\.\d+\.\d+$/);
     assert.equal(doctorJson.nativeSubagentsCount, 9);
     assert.ok(doctorJson.slicesCount > 0);
     assert.ok(doctorJson.skillsLoaded >= doctorJson.slicesCount);

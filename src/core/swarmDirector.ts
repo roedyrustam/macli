@@ -77,51 +77,68 @@ function hasValidEnvKey(name: string): boolean {
 
 function selectGeminiModelId(profile: ReasoningProfileId): { primary: string; fallback: string } {
   if (profile === 'speed') {
-    return { primary: 'gemini-2.5-flash-lite', fallback: 'gemini-2.5-flash' };
+    return { primary: 'gemini-3.5-flash-lite', fallback: 'gemini-3.8-flash' };
   }
   if (profile === 'deep' || profile === 'exhaustive') {
-    return { primary: 'gemini-2.5-pro', fallback: 'gemini-2.5-flash' };
+    return { primary: 'gemini-4-argon', fallback: 'gemini-3.8-flash' };
   }
-  return { primary: 'gemini-2.5-flash', fallback: 'gemini-2.5-flash-lite' };
+  return { primary: 'gemini-3.8-flash', fallback: 'gemini-3.5-flash-lite' };
 }
 
 function selectAnthropicModelId(profile: ReasoningProfileId): { primary: string; fallback: string } {
   if (profile === 'speed') {
-    return { primary: 'claude-haiku-4-5-20251001', fallback: 'claude-sonnet-4-5-20250929' };
+    return { primary: 'claude-haiku-5-5', fallback: 'claude-sonnet-5-6' };
   }
   if (profile === 'deep' || profile === 'exhaustive') {
-    return { primary: 'claude-opus-4-6', fallback: 'claude-sonnet-4-5-20250929' };
+    return { primary: 'claude-opus-5-6', fallback: 'claude-sonnet-5-6' };
   }
-  return { primary: 'claude-sonnet-4-5-20250929', fallback: 'claude-haiku-4-5-20251001' };
+  return { primary: 'claude-sonnet-5-6', fallback: 'claude-haiku-5-5' };
 }
 
-function estimateCostUsd(modelLabel: string, inputTokens: number, outputTokens: number): number {
-  const lower = modelLabel.toLowerCase();
-  let inRate = 0.0000003; // default flash-tier $/token
-  let outRate = 0.0000025;
-  if (lower.includes('opus')) {
-    inRate = 0.000015;
-    outRate = 0.000075;
-  } else if (lower.includes('sonnet')) {
-    inRate = 0.000003;
-    outRate = 0.000015;
-  } else if (lower.includes('haiku')) {
-    inRate = 0.0000008;
-    outRate = 0.000004;
-  } else if (lower.includes('pro')) {
-    inRate = 0.00000125;
-    outRate = 0.00001;
-  } else if (lower.includes('flash-lite')) {
-    inRate = 0.0000001;
-    outRate = 0.0000004;
+/**
+ * No `temperature`: current Claude models reject sampling parameters and Gemini 4 ignores them.
+ * `maxTokens` leaves room for thinking, which counts toward the output limit.
+ */
+function createAnthropicModel(model: string, profile: ReasoningProfileId): ChatAnthropic {
+  return new ChatAnthropic({
+    model,
+    maxTokens: profile === 'exhaustive' ? 20_000 : 16_000,
+    apiKey: process.env.ANTHROPIC_API_KEY,
+  });
+}
+
+function createGeminiModel(model: string): ChatGoogleGenerativeAI {
+  return new ChatGoogleGenerativeAI({ model, apiKey: process.env.GOOGLE_API_KEY });
+}
+
+// Standard list prices in USD per million tokens [input, output], checked 2026-12.
+const MODEL_PRICES: Record<string, [number, number]> = {
+  'claude-opus-5-6': [4, 20],
+  'claude-sonnet-5-6': [2, 10],
+  'claude-haiku-5-5': [0.1, 0.5],
+  'gemini-4-argon': [4, 20],
+  'gemini-3.8-flash': [1.5, 7.5], // list price from 2027-01-01
+  'gemini-3.5-flash-lite': [0.3, 2.5],
+};
+// Unlisted models (e.g. via MACLI_MODEL) are priced high so that --max-cost errs on the safe side.
+const UNKNOWN_MODEL_PRICE: [number, number] = [4, 20];
+
+/** Estimates the cost of a single request. */
+export function estimateCostUsd(modelLabel: string, inputTokens: number, outputTokens: number): number {
+  const id = modelLabel.replace(/^(?:anthropic|google):/, '').replace(/^models\//, '');
+  let [inRate, outRate] = MODEL_PRICES[id] ?? UNKNOWN_MODEL_PRICE;
+  // Haiku 5.5 charges a higher rate for prompts over 100k tokens.
+  if (id === 'claude-haiku-5-5' && inputTokens > 100_000) {
+    [inRate, outRate] = [0.5, 2.5];
   }
-  return Number((inputTokens * inRate + outputTokens * outRate).toFixed(6));
+  return Number(((inputTokens * inRate + outputTokens * outRate) / 1_000_000).toFixed(6));
 }
 
 function extractTokenUsage(messages: BaseMessage[], modelLabel: string): TokenUsageSummary {
   let inputTokens = 0;
   let outputTokens = 0;
   let totalTokens = 0;
+  let estimatedCostUsd = 0;
   for (const msg of messages) {
     const meta = (msg as unknown as { usage_metadata?: Record<string, unknown> }).usage_metadata;
     if (meta && typeof meta === 'object') {
@@ -131,13 +148,17 @@ function extractTokenUsage(messages: BaseMessage[], modelLabel: string): TokenUs
       inputTokens += inp;
       outputTokens += out;
       totalTokens += tot;
+      // The fallback may have answered, so prefer the model reported by the response.
+      const response = (msg as unknown as { response_metadata?: Record<string, unknown> }).response_metadata;
+      const served = response?.model ?? response?.model_name;
+      estimatedCostUsd += estimateCostUsd(typeof served === 'string' ? served : modelLabel, inp, out);
     }
   }
   return {
     inputTokens,
     outputTokens,
     totalTokens,
-    estimatedCostUsd: estimateCostUsd(modelLabel, inputTokens, outputTokens),
+    estimatedCostUsd: Number(estimatedCostUsd.toFixed(6)),
   };
 }
 
@@ -210,23 +231,10 @@ export class SwarmDirector {
     if (preferAnthropic && hasAnthropic) {
       const ids = selectAnthropicModelId(profile);
       const primaryId = forcedModel || ids.primary;
-      const primary = new ChatAnthropic({
-        model: primaryId,
-        temperature: 0,
-        maxTokens: profile === 'exhaustive' ? 8192 : 4096,
-        apiKey: process.env.ANTHROPIC_API_KEY,
-      });
+      const primary = createAnthropicModel(primaryId, profile);
       const fallback = hasGoogle
-        ? new ChatGoogleGenerativeAI({
-            model: selectGeminiModelId(profile).primary,
-            temperature: 0,
-            apiKey: process.env.GOOGLE_API_KEY,
-          })
-        : new ChatAnthropic({
-            model: ids.fallback,
-            temperature: 0,
-            apiKey: process.env.ANTHROPIC_API_KEY,
-          });
+        ? createGeminiModel(selectGeminiModelId(profile).primary)
+        : createAnthropicModel(ids.fallback, profile);
       return {
         primary,
         fallback,
@@ -239,22 +247,10 @@ export class SwarmDirector {
 
     const ids = selectGeminiModelId(profile);
     const primaryId = forcedModel || ids.primary;
-    const primary = new ChatGoogleGenerativeAI({
-      model: primaryId,
-      temperature: 0,
-      apiKey: process.env.GOOGLE_API_KEY,
-    });
+    const primary = createGeminiModel(primaryId);
     const fallback = hasAnthropic
-      ? new ChatAnthropic({
-          model: selectAnthropicModelId(profile).primary,
-          temperature: 0,
-          apiKey: process.env.ANTHROPIC_API_KEY,
-        })
-      : new ChatGoogleGenerativeAI({
-          model: ids.fallback,
-          temperature: 0,
-          apiKey: process.env.GOOGLE_API_KEY,
-        });
+      ? createAnthropicModel(selectAnthropicModelId(profile).primary, profile)
+      : createGeminiModel(ids.fallback);
 
     return {
       primary,

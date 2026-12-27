@@ -34,7 +34,7 @@ export class McpClientManager {
     });
 
     const client = new Client(
-      { name: 'macli-client', version: '2.0.0' },
+      { name: 'macli-client', version: '2.1.0' },
       { capabilities: {} }
     );
 

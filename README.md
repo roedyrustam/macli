@@ -1,6 +1,6 @@
 <div align="center">
 
-# Macli v2.0.0 — Enterprise AI Agent Swarm Orchestrator
+# Macli v2.1.0 — Enterprise AI Agent Swarm Orchestrator
 
 [![Build and Test](https://github.com/roedyrustam/macli/actions/workflows/build.yml/badge.svg)](https://github.com/roedyrustam/macli/actions/workflows/build.yml)
 [![NPM Version](https://img.shields.io/npm/v/@roedyrustam/macli.svg?color=cb3837&logo=npm)](https://www.npmjs.com/package/@roedyrustam/macli)
@@ -18,7 +18,7 @@
 
 ---
 
-## Core Capabilities (v2.0.0)
+## Core Capabilities
 
 - **9 Native Specialist Subagents**: Orchestrates `swarm-architect`, `fullstack-craftsman`, `quality-guardian`, `data-rag-architect`, `fintech-payment-sentinel`, `cloud-devops-sre`, `ai-mcp-engineer`, `mobile-spatial-craftsman`, and `reverse-security-auditor`.
 - **3 Swarm Execution Topologies**:

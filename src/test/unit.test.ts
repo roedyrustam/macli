@@ -9,7 +9,7 @@ import { FakeListChatModel } from '@langchain/core/utils/testing';
 import { promisify } from 'node:util';
 import { McpClientManager } from '../core/mcpClient';
 import { loadSkills, parseSkillMarkdown } from '../core/skillLoader';
-import { SwarmDirector } from '../core/swarmDirector';
+import { estimateCostUsd, SwarmDirector } from '../core/swarmDirector';
 import { createOsTools, resolveSafeWorkspacePath } from '../core/tools/osTools';
 import { getVibesTools } from '../core/tools/vibesTools';
 
@@ -235,6 +235,95 @@ describe('Macli Hermetic Unit Suite', () => {
       if (previousKey === undefined) delete process.env.GOOGLE_API_KEY;
       else process.env.GOOGLE_API_KEY = previousKey;
       await rm(base, { recursive: true, force: true });
+    }
+  });
+
+  it('sends valid requests to current Claude and Gemini models across a tool round trip', async () => {
+    const originalFetch = globalThis.fetch;
+    const envNames = ['GOOGLE_API_KEY', 'ANTHROPIC_API_KEY', 'MACLI_PROVIDER', 'MACLI_MODEL', 'VIBES_PLUG_ROOT'];
+    const previous = envNames.map((name) => [name, process.env[name]] as const);
+    const workspace = await mkdtemp(path.join(os.tmpdir(), 'macli-wire-'));
+    await writeFile(path.join(workspace, 'note.txt'), 'hello');
+    type Body = Record<string, any>;
+    const requests: Array<{ url: string; body: Body }> = [];
+
+    const reply = (url: string, body: Body): Body => {
+      const answered = JSON.stringify(body).includes(url.includes('anthropic') ? 'tool_result' : 'functionResponse');
+      if (url.includes('anthropic')) {
+        return {
+          id: `msg_${requests.length}`, type: 'message', role: 'assistant', model: body.model,
+          stop_reason: answered ? 'end_turn' : 'tool_use',
+          content: answered
+            ? [{ type: 'text', text: 'done' }]
+            : [
+                { type: 'thinking', thinking: '', signature: 'sig-claude' },
+                { type: 'tool_use', id: 'call_1', name: 'file_reader', input: { filePath: 'note.txt' } },
+              ],
+          usage: { input_tokens: 1000, output_tokens: 100 },
+        };
+      }
+      const part = answered
+        ? { text: 'done' }
+        : { functionCall: { id: 'call_1', name: 'file_reader', args: { filePath: 'note.txt' } }, thoughtSignature: 'sig-gemini' };
+      return {
+        candidates: [{ content: { role: 'model', parts: [part] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 100, totalTokenCount: 1100 },
+      };
+    };
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = String(input?.url ?? input);
+      const body = JSON.parse(String(init?.body ?? (await input.text()))) as Body;
+      requests.push({ url, body });
+      return new Response(JSON.stringify(reply(url, body)), {
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      for (const name of envNames) delete process.env[name];
+      process.env.VIBES_PLUG_ROOT = path.join(os.tmpdir(), 'macli-no-plugin');
+
+      for (const provider of ['anthropic', 'google'] as const) {
+        requests.length = 0;
+        delete process.env.ANTHROPIC_API_KEY;
+        delete process.env.GOOGLE_API_KEY;
+        process.env[provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'GOOGLE_API_KEY'] = 'test-key';
+
+        const res = await new SwarmDirector([], new McpClientManager()).executeTask('Read note.txt', {
+          topology: 'fan_out_fan_in',
+          reasoning: 'deep',
+          json: true,
+          workspaceRoot: workspace,
+        });
+        assert.equal(res.success, true, res.workers[0]?.output);
+        assert.equal(res.workers[0].output, 'done');
+        assert.ok(requests.length >= 3, 'expected tool call, tool result, and synthesis requests');
+
+        const followUp = JSON.stringify(requests[1].body);
+        if (provider === 'anthropic') {
+          assert.equal(requests[0].body.model, 'claude-opus-5-6');
+          assert.equal(requests[0].body.max_tokens, 16000);
+          for (const key of ['temperature', 'top_p', 'top_k', 'thinking']) {
+            assert.equal(requests[0].body[key], undefined, `${key} must be omitted`);
+          }
+          assert.match(followUp, /sig-claude/);
+          assert.equal(res.tokenUsage?.estimatedCostUsd, 0.012);
+        } else {
+          assert.match(requests[0].url, /gemini-4-argon/);
+          assert.equal(requests[0].body.generationConfig?.temperature, undefined);
+          assert.match(followUp, /sig-gemini/);
+          assert.equal(res.tokenUsage?.estimatedCostUsd, 0.012);
+        }
+      }
+      assert.equal(estimateCostUsd('claude-haiku-5-5', 200_000, 0), 0.1);
+    } finally {
+      globalThis.fetch = originalFetch;
+      for (const [name, value] of previous) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      await rm(workspace, { recursive: true, force: true });
     }
   });
 });

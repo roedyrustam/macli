@@ -7,11 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-28
+
 ### Changed
+- Model cascade now uses `gemini-3.5-flash-lite` / `gemini-3.8-flash` / `gemini-4-argon` and `claude-haiku-5-5` / `claude-sonnet-5-6` / `claude-opus-5-6`.
+- `temperature` is no longer sent (current Claude models reject it), and Claude gets 16,000–20,000 output tokens so thinking fits.
+- Cost estimates use current list prices for the model that served each request; unlisted models are priced high.
 - Aligned with `vibes-plug` 6.0.0: CLI help and tool descriptions no longer hardcode versions or counts, docs are updated, and the three new chain recipes are listed.
 - CI now runs the integration suite against a pinned `vibes-plug` commit.
 
 ### Fixed
+- `--reasoning` is no longer ignored when `vibes-plug` is not installed.
 - LLM mode failed for every specialist with `llm must define bindTools method`; tools are now bound to each model before the fallback chain is composed.
 - LLM mode no longer aborts when `vibes-plug` is not installed (Blackboard writes are skipped).
 - Token and cost budgets no longer double-count earlier rounds during `critic_validator` repairs.

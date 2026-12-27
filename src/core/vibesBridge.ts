@@ -391,6 +391,7 @@ export async function planSwarmTask(
     };
   }
 
+  const profile = (options?.reasoning || 'balanced') as ReasoningProfileId;
   return {
     topology: options?.topology || 'fan_out_fan_in',
     subagents: [
@@ -399,11 +400,11 @@ export async function planSwarmTask(
         skill: 'fullstack-expert',
         subagent: 'fullstack-craftsman',
         focus: 'Fullstack delivery',
-        thinkingBudget: 'balanced (8,192 tokens)',
+        thinkingBudget: `${profile} (8,192 tokens)`,
       },
     ],
     totalWorkers: 1,
-    reasoningProfile: 'balanced',
+    reasoningProfile: profile,
     thinkingBudgetTokens: 8192,
     targetModelTier: 'Flash / Sonnet',
     estimatedTokenCost: 8192,

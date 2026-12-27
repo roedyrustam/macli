@@ -1,6 +1,6 @@
 {
   "name": "@roedyrustam/macli",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Enterprise AI Agent Swarm Orchestrator CLI powered by LangGraph, MCP, and vibes-plug",
   "main": "dist/index.js",
   "bin": {
@@ -66,9 +66,9 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@langchain/anthropic": "^1.6.7",
+    "@langchain/anthropic": "^1.6.12",
     "@langchain/core": "^1.2.7",
-    "@langchain/google-genai": "^2.3.6",
+    "@langchain/google-genai": "^2.3.12",
     "@langchain/langgraph": "^1.7.4",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "commander": "^12.1.0",
